@@ -16,5 +16,7 @@ raw-window-handle = "0.6.2"
 pollster = "0.4"
 rustix = { version = "1", features = ["event", "fs"] }
 log = "0.4"
-# Snapshots are saved as PNG.
+# Snapshots are saved as PNG; icons are PNG or SVG.
 image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = { version = "0.45", default-features = false }
+serde_json = "1"

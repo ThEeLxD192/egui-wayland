@@ -2,7 +2,9 @@
 //! through smithay-client-toolkit and wgpu. Shared by stickynotes and
 //! launcher (~/Repositories), so a fix here reaches both.
 //!
-//! `snapshot` draws a UI off screen to a PNG, with the same GPU path.
+//! Also shared helpers for those apps: `snapshot` draws a UI off screen to a
+//! PNG with the same GPU path; `theme` gives the Quickshell bar's colors and
+//! font; `icons` finds and loads icons from the icon theme.
 //!
 //! Adapted from wayapp 0.4.1 (https://github.com/Ciantic/wayapp), MIT licensed:
 //! see third_party/wayapp-LICENSE.txt.
@@ -16,7 +18,9 @@ mod egui_surface_state;
 mod egui_wgpu_renderer;
 mod frame_scheduler;
 mod kind;
+pub mod icons;
 pub mod snapshot;
+pub mod theme;
 
 pub use application::*;
 pub use egui_input_handler::*;
