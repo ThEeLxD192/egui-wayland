@@ -1,0 +1,20 @@
+[package]
+name = "egui-wayland"
+version = "0.1.0"
+edition = "2024"
+description = "egui on Wayland without winit: xdg windows and wlr-layer-shell surfaces (smithay-client-toolkit + wgpu). Shared by stickynotes and launcher."
+license = "MIT"
+
+[dependencies]
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = "0.38"
+smithay-client-toolkit = "0.21.1"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = "0.32.13"
+raw-window-handle = "0.6.2"
+pollster = "0.4"
+rustix = { version = "1", features = ["event", "fs"] }
+log = "0.4"
+# Snapshots are saved as PNG.
+image = { version = "0.25", default-features = false, features = ["png"] }
