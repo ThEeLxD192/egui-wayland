@@ -20,7 +20,6 @@ mod frame_scheduler;
 mod kind;
 pub mod icons;
 pub mod snapshot;
-pub mod theme;
 
 pub use application::*;
 pub use egui_input_handler::*;
@@ -28,3 +27,6 @@ pub use egui_surface_state::*;
 pub use egui_wgpu_renderer::*;
 pub(crate) use frame_scheduler::*;
 pub use kind::*;
+
+/// The bar's colors and font (its own crate: it works on Windows too).
+pub use egui_theme as theme;

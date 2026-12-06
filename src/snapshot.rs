@@ -18,6 +18,18 @@ pub fn save(
     width: u32,
     height: u32,
     focused: bool,
+    ui: impl FnMut(&mut egui::Ui),
+) -> Result<(), String> {
+    save_with_pointer(path, width, height, focused, None, ui)
+}
+
+/// Like `save`, with the pointer resting at `pointer` (to see hover states).
+pub fn save_with_pointer(
+    path: &Path,
+    width: u32,
+    height: u32,
+    focused: bool,
+    pointer: Option<egui::Pos2>,
     mut ui: impl FnMut(&mut egui::Ui),
 ) -> Result<(), String> {
     let ctx = egui::Context::default();
@@ -27,6 +39,7 @@ pub fn save(
             egui::vec2(width as f32, height as f32),
         )),
         focused,
+        events: pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
         ..Default::default()
     };
 
