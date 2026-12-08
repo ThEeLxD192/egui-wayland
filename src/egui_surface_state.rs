@@ -63,7 +63,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         let kind = t.clone().into();
         let wl_surface = kind.get_wl_surface();
         let egui_context = Context::default();
-        let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn, &app.gpu);
+        let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn, &app.gpu, app.lost_handler());
         let input_state = WaylandToEguiInput::new();
         let emitter = app.get_event_emitter();
         let wl_surface_clone = wl_surface.clone();

@@ -257,6 +257,9 @@ pub struct Application {
     dispatch_fn: Arc<dyn Fn(DispatchToken) + Send + Sync + 'static>,
     /// The connection to the compositor is gone (it quit or crashed).
     disconnected: Arc<AtomicBool>,
+    /// The GPU device was lost (driver reset): the compositor may be fine,
+    /// so the app can start over.
+    gpu_lost: Arc<AtomicBool>,
     /// Key repeat: the keyboard is bound without SCTK's repeat (it needs a
     /// calloop loop), so a held key is repeated here, on a thread.
     key_repeat: KeyRepeat,
@@ -363,15 +366,33 @@ impl Application {
             dispatcher: None,
             dispatch_fn: Arc::new(dispatch_fn),
             disconnected: Arc::new(AtomicBool::new(false)),
+            gpu_lost: Arc::new(AtomicBool::new(false)),
             // Hyprland's defaults until the compositor tells.
             key_repeat: KeyRepeat { info: Some((25, 600)), generation: Arc::new(AtomicU64::new(0)), held: None },
         }
     }
 
-    /// The compositor is gone: nothing can be shown any more, and the
-    /// Wayland objects must not be used.
+    /// The compositor is gone, or the GPU (a driver reset): nothing can be
+    /// shown any more. The app should save what it must and quit.
     pub fn is_disconnected(&self) -> bool {
-        self.disconnected.load(Ordering::Acquire)
+        self.disconnected.load(Ordering::Acquire) || self.is_gpu_lost()
+    }
+
+    /// The GPU was lost while the compositor still runs: a new process
+    /// (a restart of the app) can draw again.
+    pub fn is_gpu_lost(&self) -> bool {
+        self.gpu_lost.load(Ordering::Acquire)
+    }
+
+    /// For the GPU: marks the app as unable to draw and wakes its loop,
+    /// which then sees `is_disconnected`.
+    pub(crate) fn lost_handler(&self) -> impl Fn() + Send + Sync + 'static {
+        let gpu_lost = self.gpu_lost.clone();
+        let emitter = self.get_event_emitter();
+        move || {
+            gpu_lost.store(true, Ordering::Release);
+            emitter.emit_events(Vec::new());
+        }
     }
 
     pub fn take_wayland_events(&mut self) -> Vec<WaylandEvent> {
@@ -456,7 +477,7 @@ impl Application {
         // 1. External events emitted via WaylandEventEmitter (they don't need to
         //    trigger dispatching)
         // 2. Events coming from Wayland connection
-        if !token.is_from_wayland() || self.is_disconnected() {
+        if !token.is_from_wayland() || self.disconnected.load(Ordering::Acquire) {
             self.wayland_events.lock().unwrap().drain(..).collect()
         } else {
             if let Some(mut dispatcher) = self.dispatcher.take() {

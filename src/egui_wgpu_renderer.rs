@@ -49,6 +49,7 @@ impl Gpu {
         cell: &OnceLock<Arc<Gpu>>,
         conn: &Connection,
         wl_surface: &WlSurface,
+        on_lost: impl Fn() + Send + Sync + 'static,
     ) -> (Arc<Gpu>, Surface<'static>) {
         if let Some(gpu) = cell.get() {
             let surface = EguiWgpuRenderer::create_wgpu_surface(&gpu.instance, conn, wl_surface);
@@ -69,6 +70,25 @@ impl Gpu {
             ..Default::default()
         }))
         .expect("Failed to request WGPU device");
+        // wgpu's default is to panic on any error, which would end the app
+        // with its unsaved state: log instead (a bad frame at worst), the
+        // first ones and then every thousandth so a lasting one doesn't
+        // flood the journal.
+        let errors = std::sync::atomic::AtomicU64::new(0);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 10 || n.is_multiple_of(1000) {
+                log::error!("[EGUI] GPU error #{}: {e}", n + 1);
+            }
+        }));
+        // A lost device (driver reset, GPU hang) never draws again: tell
+        // the app, which quits cleanly as when the compositor goes.
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                log::error!("[EGUI] GPU device lost ({reason:?}): {message}");
+                on_lost();
+            }
+        });
         let gpu = Arc::new(Gpu {
             instance,
             adapter,
@@ -105,8 +125,9 @@ impl EguiWgpuRenderer {
         wl_surface: &WlSurface,
         conn: &Connection,
         gpu: &OnceLock<Arc<Gpu>>,
+        on_gpu_lost: impl Fn() + Send + Sync + 'static,
     ) -> EguiWgpuRenderer {
-        let (gpu, surface) = Gpu::get_or_create(gpu, conn, wl_surface);
+        let (gpu, surface) = Gpu::get_or_create(gpu, conn, wl_surface, on_gpu_lost);
 
         let caps = surface.get_capabilities(&gpu.adapter);
         // egui blends in gamma space and expects a non-sRGB target; an sRGB

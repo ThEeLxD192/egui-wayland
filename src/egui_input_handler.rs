@@ -141,6 +141,26 @@ impl WaylandToEguiInput {
     }
 
     pub fn handle_keyboard_event(&mut self, event: &KeyEvent, pressed: bool, is_repeat: bool) {
+        // The older clipboard keys, which many still use. Shift+Delete is
+        // only Cut: as a Delete key too, it would also remove the character
+        // after the cut text.
+        let shift_delete = matches!(event.keysym, Keysym::Delete | Keysym::KP_Delete)
+            && self.modifiers.shift
+            && !self.modifiers.ctrl;
+        if shift_delete && (is_repeat || !pressed) {
+            return;
+        }
+        if pressed && !is_repeat {
+            match (event.keysym, self.modifiers.ctrl, self.modifiers.shift) {
+                (Keysym::Insert | Keysym::KP_Insert, true, false) => self.events.push(Event::Copy),
+                (Keysym::Insert | Keysym::KP_Insert, false, true) => self.paste_requested = Some(false),
+                (Keysym::Delete | Keysym::KP_Delete, false, true) => {
+                    self.events.push(Event::Cut);
+                    return;
+                }
+                _ => (),
+            }
+        }
         if pressed && !is_repeat && self.modifiers.ctrl {
             let shift = self.modifiers.shift;
             // Lowercased: with Caps Lock on, Ctrl+C gives `C`. Copy and
@@ -229,9 +249,7 @@ impl WaylandToEguiInput {
             egui::OutputCommand::TextSelectionSettled(str) => {
                 trace!("[INPUT] TextSelectionSettled command received: {}", str);
             }
-            egui::OutputCommand::OpenUrl(url) => {
-                trace!("[INPUT] OpenUrl command received: {}", url.url);
-            }
+            egui::OutputCommand::OpenUrl(url) => open_url(&url.url),
         }
     }
 
@@ -318,7 +336,29 @@ fn wayland_button_to_egui(button: u32) -> Option<PointerButton> {
         0x110 => Some(PointerButton::Primary),
         0x111 => Some(PointerButton::Secondary),
         0x112 => Some(PointerButton::Middle),
+        // The side buttons: back (BTN_SIDE, or BTN_BACK on some mice) and
+        // forward (BTN_EXTRA, BTN_FORWARD).
+        0x113 | 0x116 => Some(PointerButton::Extra1),
+        0x114 | 0x115 => Some(PointerButton::Extra2),
         _ => None,
+    }
+}
+
+/// egui's `ctx.open_url` (a clicked hyperlink): the desktop's handler
+/// opens it, without waiting; a thread reaps it so it leaves no zombie.
+fn open_url(url: &str) {
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => log::warn!("[INPUT] cannot open {url}: {e}"),
     }
 }
 
