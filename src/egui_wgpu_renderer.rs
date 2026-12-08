@@ -91,6 +91,8 @@ pub struct EguiWgpuRenderer {
     wgpu_surface_config: Option<SurfaceConfiguration>,
     gpu: Arc<Gpu>,
     output_format: TextureFormat,
+    present_mode: wgpu::PresentMode,
+    alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
     height: u32,
     wl_surface: WlSurface,
@@ -116,6 +118,21 @@ impl EguiWgpuRenderer {
             .find(|f| caps.formats.contains(f))
             .or_else(|| caps.formats.first().copied())
             .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+        // Configuring a mode the surface lacks is a validation error, which
+        // wgpu turns into a panic: Mailbox (no waiting on the compositor)
+        // where there is one, else Fifo, which every surface has. Alpha
+        // premultiplied, as egui draws it, if the surface takes it.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        let alpha_mode = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::Inherit]
+            .into_iter()
+            .find(|m| caps.alpha_modes.contains(m))
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+        log::debug!("[EGUI] Present mode {present_mode:?}, alpha {alpha_mode:?}");
 
         let egui_renderer = Renderer::new(
             &gpu.device,
@@ -134,6 +151,8 @@ impl EguiWgpuRenderer {
             wgpu_surface_config: None,
             gpu,
             output_format,
+            present_mode,
+            alpha_mode,
             width: 0,
             height: 0,
             wl_surface: wl_surface.clone(),
@@ -210,8 +229,8 @@ impl EguiWgpuRenderer {
             format: self.output_format,
             width,
             height,
-            present_mode: wgpu::PresentMode::Mailbox,
-            alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+            present_mode: self.present_mode,
+            alpha_mode: self.alpha_mode,
             color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![self.output_format],
             desired_maximum_frame_latency: 2,

@@ -17,8 +17,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 enum FrameSchedulerSignal {
-    /// New earlier frame scheduled
-    ScheduleFrameAt(Instant),
+    /// An earlier deadline was stored: wait for it instead.
+    ScheduleFrameAt,
 
     /// Exit the frame scheduler thread
     Exit,
@@ -57,7 +57,7 @@ impl FrameScheduler {
                         }
                         // The sender stored the new (earlier) deadline: wait
                         // for it instead.
-                        Ok(FrameSchedulerSignal::ScheduleFrameAt(_)) => {}
+                        Ok(FrameSchedulerSignal::ScheduleFrameAt) => {}
                         Err(RecvTimeoutError::Timeout) => {
                             current_deadline_thrd.lock().unwrap().take();
                             emit_frame();
@@ -102,9 +102,6 @@ impl FrameScheduler {
         delay: Duration,
     ) {
         let min_delay = Duration::from_secs_f32(1.0 / *fps_target.lock().unwrap());
-        // let min_delay = std::time::Duration::from_secs(1); // ~1 FPS
-        // let min_delay = std::time::Duration::from_nanos(16_666_666); // ~60 FPS
-        // let min_delay = std::time::Duration::from_nanos(3_333_333); // ~300 FPS
         let delay = delay.max(min_delay);
         let new_deadline = Instant::now() + delay;
         {
@@ -118,7 +115,7 @@ impl FrameScheduler {
             *current = Some(new_deadline);
         }
         // Wakes the thread to wait for the new deadline.
-        let _ = sender.send(FrameSchedulerSignal::ScheduleFrameAt(new_deadline));
+        let _ = sender.send(FrameSchedulerSignal::ScheduleFrameAt);
     }
 
     /// Schedule a frame update at the specified duration from now.

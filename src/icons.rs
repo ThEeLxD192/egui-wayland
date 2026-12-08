@@ -122,7 +122,7 @@ fn theme_folders(index: &str) -> Vec<(String, u32)> {
     let mut scalable = false;
     let finish = |current: &Option<String>, size: u32, scalable: bool, folders: &mut Vec<(String, u32)>| {
         if let Some(sub) = current {
-            folders.push((sub.clone(), if scalable { 0 } else { size.abs_diff(48) + 1 }));
+            folders.push((sub.clone(), if scalable { 0 } else { size.abs_diff(SIZE) + 1 }));
         }
     };
     for line in index.lines() {
@@ -152,7 +152,11 @@ fn load(path: &PathBuf) -> Option<egui::ColorImage> {
         let mut pixmap = resvg::tiny_skia::Pixmap::new(SIZE, SIZE)?;
         let size = tree.size();
         let scale = SIZE as f32 / size.width().max(size.height());
-        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        // Not square: centered, like the cropped bitmaps.
+        let dx = (SIZE as f32 - size.width() * scale) / 2.0;
+        let dy = (SIZE as f32 - size.height() * scale) / 2.0;
+        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
         Some(egui::ColorImage::from_rgba_premultiplied([SIZE as usize, SIZE as usize], pixmap.data()))
     } else {
         let image = image::load_from_memory(&bytes).ok()?.into_rgba8();

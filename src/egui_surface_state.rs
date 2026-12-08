@@ -1,7 +1,5 @@
-//! EGUI view manager implementation
-//!
-//! This module provides a ViewManager-based approach to handling EGUI surfaces
-//! following the pattern from single_color.rs
+//! One egui surface (layer surface, window or popup): its egui context,
+//! input, frame pacing and GPU renderer, driven by the app's Wayland events.
 
 use crate::Application;
 use crate::EguiWgpuRenderer;
@@ -18,11 +16,9 @@ use smithay_client_toolkit::seat::keyboard::KeyEvent;
 use smithay_client_toolkit::seat::keyboard::Modifiers as WaylandModifiers;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
-use std::num::NonZero;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::time::Duration;
-use std::time::Instant;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -38,7 +34,6 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     viewport: Option<WpViewport>,
     t: T,
     kind: Kind,
-    // renderer: EguiWgpuRendererThread, // for async rendering thread
     renderer: EguiWgpuRenderer, // surface can be suspended via renderer.suspend()
     input_state: WaylandToEguiInput,
     init_width: u32,
@@ -48,8 +43,6 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     scale_factor: i32,
     suspended: bool,
     last_fulloutput: Option<egui::FullOutput>,
-    last_ime_output: Option<egui::output::IMEOutput>,
-    frame_timings: Option<(Instant, Instant)>,
     has_keyboard_focus: bool,
     /// The pointer is over this surface: only then is its cursor ours to set.
     pointer_inside: bool,
@@ -101,8 +94,6 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             scale_factor: 1,
             suspended: false,
             last_fulloutput: None,
-            last_ime_output: None,
-            frame_timings: None,
             has_keyboard_focus: false,
             pointer_inside: false,
             cursor_sent: None,
@@ -136,14 +127,6 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.kind.get_wl_surface()
     }
 
-    // pub fn get_kind(&self) -> &Kind {
-    //     &self.kind
-    // }
-
-    // pub fn contains<V: Into<Kind>>(&self, other: V) -> bool {
-    //     self.kind == other.into()
-    // }
-
     fn configure(
         &mut self,
         app: &Application,
@@ -152,6 +135,10 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         window_state: Option<WindowState>,
     ) {
         let was_suspended = self.suspended;
+        // 0 lets the client pick: keep the size it has (asked for, or
+        // measured).
+        let width = if width == 0 { self.width } else { width };
+        let height = if height == 0 { self.height } else { height };
         log::trace!("configure {:?}: {width}x{height}", self.wl_surface().id());
         self.resize_viewport(app, width, height);
         self.width = width.max(1);
@@ -301,15 +288,6 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
 
         self.renderer
             .render_to_wgpu(full_output, width, height, pixels_per_point);
-
-        // Update frame timings
-        let now = Instant::now();
-        let old = self
-            .frame_timings
-            .as_ref()
-            .map(|(_, end)| *end)
-            .unwrap_or(now);
-        self.frame_timings = Some((old, now));
     }
 
     /// Full render of EGUI frame (layout, input + GPU rendering)
@@ -355,69 +333,8 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.scale_factor.max(1) as u32
     }
 
-    /// Send cursor position to Wayland
-    fn sync_text_input_cursor(&mut self, app: &Application) {
-        let new_ime = self
-            .last_fulloutput
-            .as_ref()
-            .and_then(|o| o.platform_output.ime);
-
-        if new_ime != self.last_ime_output {
-            trace!(
-                "[IME] IME output changed: {:?} -> {:?}",
-                self.last_ime_output, new_ime
-            );
-            self.last_ime_output = new_ime;
-
-            match new_ime {
-                Some(ime) => {
-                    if let Some(ti) = &app.text_input {
-                        trace!(
-                            "[IME] Activating Text Input with cursor rect: {:?}",
-                            ime.cursor_rect
-                        );
-                        ti.enable();
-                        ti.set_cursor_rectangle(
-                            ime.cursor_rect.min.x as i32,
-                            ime.cursor_rect.min.y as i32,
-                            ime.cursor_rect.width() as i32,
-                            ime.cursor_rect.height() as i32,
-                        );
-                        ti.commit();
-                    }
-                }
-                None => {
-                    if let Some(ti) = &app.text_input {
-                        trace!("[IME] Deactivating Text Input");
-                        ti.disable();
-                        ti.commit();
-                    }
-                }
-            }
-        }
-    }
-
-    /// Get the last frame timings (previous frame time, current frame time)
-    pub fn get_frame_timings(&self) -> Option<(Instant, Instant)> {
-        self.frame_timings
-    }
-
-    /// Get FPS of last two frames
-    ///
-    /// EGUI is immediate mode GUI, this means it easier to show historical FPS,
-    /// as most of the time it could be zero.
-    pub fn get_fps(&self) -> f32 {
-        if let Some((prev_frame, next_frame)) = &self.frame_timings {
-            let frame_time = next_frame.duration_since(*prev_frame).as_secs_f32();
-            if frame_time > 0.0 {
-                return 1.0 / frame_time;
-            }
-        }
-        0.0
-    }
-
-    /// Handle Wayland events and update surfaces accordingly
-    /// Returns an optional cursor shape change
+    /// Handles the events meant for this surface (and those for every
+    /// surface, like output changes), drawing with `ui` when they need it.
     pub fn handle_events(
         &mut self,
         app: &mut Application,
@@ -431,16 +348,8 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 }
             match event {
                 WaylandEvent::WindowConfigure(_, configure) => {
-                    let width = configure
-                        .new_size
-                        .0
-                        .unwrap_or_else(|| NonZero::new(self.init_width).unwrap())
-                        .get();
-                    let height = configure
-                        .new_size
-                        .1
-                        .unwrap_or_else(|| NonZero::new(self.init_height).unwrap())
-                        .get();
+                    let width = configure.new_size.0.map_or(self.init_width, |w| w.get());
+                    let height = configure.new_size.1.map_or(self.init_height, |h| h.get());
 
                     self.configure(app, width, height, Some(configure.state));
                     self.render(ui);
@@ -477,13 +386,11 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 WaylandEvent::Frame(_, _) => {
                     self.process_egui_frame(ui);
                     self.update_cursor(app);
-                    self.sync_text_input_cursor(app);
                     self.present();
                 }
                 WaylandEvent::ScaleFactorChanged(_, factor) => {
                     self.scale_factor_changed(*factor);
                     self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
                     self.request_frame();
                 }
                 WaylandEvent::PointerEvent((surface, position, event_kind)) => {
@@ -509,46 +416,45 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     } else {
                         self.process_egui_frame(ui);
                         self.update_cursor(app);
-                        self.sync_text_input_cursor(app);
-                    }
+                        }
                 }
                 WaylandEvent::KeyboardEnter(_, _serials, _keysyms) => {
                     self.handle_keyboard_enter();
                     self.has_keyboard_focus = true;
                     self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
                 }
                 WaylandEvent::KeyboardLeave(_) => {
                     self.handle_keyboard_leave();
                     self.has_keyboard_focus = false;
                     self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
                 }
                 WaylandEvent::KeyPress(key_event) => {
                     if self.has_keyboard_focus {
                         self.handle_keyboard_event(key_event, true, false);
                         self.process_egui_frame(ui);
-                        self.sync_text_input_cursor(app);
-                    }
+                        }
                 }
                 WaylandEvent::KeyRelease(key_event) => {
                     if self.has_keyboard_focus {
                         self.handle_keyboard_event(key_event, false, false);
                         self.process_egui_frame(ui);
-                        self.sync_text_input_cursor(app);
-                    }
+                        }
                 }
                 WaylandEvent::KeyRepeat(key_event) => {
                     if self.has_keyboard_focus {
                         self.handle_keyboard_event(key_event, true, true);
                         self.process_egui_frame(ui);
-                        self.sync_text_input_cursor(app);
-                    }
+                        }
                 }
                 WaylandEvent::ModifiersChanged(modifiers) => {
                     self.update_modifiers(modifiers);
+                    // They come with the keyboard: only the surface that has
+                    // it redraws (Shift or Ctrl alone must not run every
+                    // bar and popup).
+                    if !self.has_keyboard_focus {
+                        continue;
+                    }
                     self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
 
                     // Note: EGUI Doesn't have Event::ModifiersChanged, so we need to
                     // request a frame manually here. There doesn't appear to be a way to determine
@@ -561,43 +467,6 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     // It doesn't call on_keyboard_input, it just updates state of modifiers without
                     // emitting events.
                     self.request_frame();
-                }
-                WaylandEvent::ImeEnter(surface) => {
-                    trace!("[IME] ImeEnter for surface {:?}", surface.id());
-                    self.input_state.handle_ime_enter();
-                    self.process_egui_frame(ui);
-                }
-                WaylandEvent::ImeLeave(surface) => {
-                    trace!("[IME] ImeLeave for surface {:?}", surface.id());
-                    self.input_state.handle_ime_leave();
-                    self.process_egui_frame(ui);
-                }
-                WaylandEvent::ImeCommitString(text) => {
-                    trace!("[IME] ImeCommitString buffered: {:?}", text);
-                    self.input_state
-                        .handle_ime_commit(text.as_ref().unwrap_or(&"".to_string()));
-                    self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
-                }
-                WaylandEvent::ImePreeditString(text, cursor_begin, cursor_end) => {
-                    trace!("[IME] ImePreeditString buffered: {:?}", text);
-                    self.input_state.handle_ime_preedit_string(
-                        text.as_ref().unwrap_or(&"".to_string()),
-                        *cursor_begin,
-                        *cursor_end,
-                    );
-                    self.process_egui_frame(ui);
-                    self.sync_text_input_cursor(app);
-                }
-                WaylandEvent::ImeDeleteSurroundingText(before_length, after_length) => {
-                    trace!(
-                        "[IME] ImeDeleteSurroundingText buffered: before={}, after={}",
-                        before_length, after_length
-                    );
-                    // EGUI Really doesn't have this
-                }
-                WaylandEvent::ImeDone(_serial) => {
-                    // It doesn't seem to need this?
                 }
                 WaylandEvent::DndEnter(_, x, y) | WaylandEvent::DndMotion(_, x, y) => {
                     self.input_state.handle_dnd_motion(*x, *y);
@@ -669,34 +538,5 @@ impl<T: Into<Kind> + Clone> Deref for EguiSurfaceState<T> {
 impl<T: Into<Kind> + Clone> DerefMut for EguiSurfaceState<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.t
-    }
-}
-
-/// Helper trait to allow calling `contains` on `Option<EguiSurfaceState<T>>`
-pub trait OptionEguiSurfaceStateExt<T: Into<Kind> + Clone> {
-    // fn contains<V: Into<Kind>>(&self, other: V) -> bool;
-
-    fn handle_events(
-        &mut self,
-        app: &mut Application,
-        events: &[WaylandEvent],
-        ui: &mut impl FnMut(&mut egui::Ui),
-    ) -> ();
-}
-
-impl<T: Into<Kind> + Clone> OptionEguiSurfaceStateExt<T> for Option<EguiSurfaceState<T>> {
-    // fn contains<V: Into<Kind>>(&self, other: V) -> bool {
-    //     self.as_ref().map_or(false, |s| s.contains(other))
-    // }
-
-    fn handle_events(
-        &mut self,
-        app: &mut Application,
-        events: &[WaylandEvent],
-        ui: &mut impl FnMut(&mut egui::Ui),
-    ) {
-        if let Some(surface_state) = self {
-            surface_state.handle_events(app, events, ui);
-        }
     }
 }

@@ -1,10 +1,7 @@
-//! EGUI view manager implementation
-//!
-//! This module provides a ViewManager-based approach to handling EGUI surfaces
-//! following the pattern from single_color.rs
+//! Wayland input (pointer, keyboard, scrolling, drag and drop) turned into
+//! egui's RawInput, and egui's cursor turned into a Wayland cursor shape.
 
 use egui::Event;
-use egui::ImeEvent;
 use egui::Key;
 use egui::Modifiers as EguiModifiers;
 use egui::PointerButton;
@@ -242,59 +239,6 @@ impl WaylandToEguiInput {
 
     pub fn handle_paste_text(&mut self, text: String) {
         self.events.push(Event::Paste(text));
-    }
-
-    pub fn handle_ime_enter(&mut self) {
-        trace!("[INPUT] IME enabled");
-        // ImeEvent::Enabled is deprecated and no longer used by egui
-    }
-
-    pub fn handle_ime_leave(&mut self) {
-        trace!("[INPUT] IME disabled");
-        // ImeEvent::Disabled is deprecated and no longer used by egui
-    }
-
-    pub fn handle_ime_commit(&mut self, text: &str) {
-        trace!("[INPUT] Committing IME text: {}", text);
-        self.events
-            .push(Event::Ime(ImeEvent::Commit(text.to_string())));
-    }
-
-    pub fn handle_ime_preedit_string(&mut self, text: &str, _cursor_begin: i32, _cursor_end: i32) {
-        trace!("[INPUT] IME preedit: {:?}", text);
-        self.events.push(Event::Ime(ImeEvent::Preedit {
-            text: text.to_string(),
-            active_range_chars: None,
-        }));
-    }
-
-    pub fn handle_ime_delete_surrounding_text(&mut self, before_length: u32, after_length: u32) {
-        trace!(
-            "[INPUT] IME delete surrounding text: before={} bytes, after={} bytes",
-            before_length, after_length
-        );
-        // egui has no native DeleteSurroundingText event. Approximate with key
-        // presses: divide byte counts by 3 (UTF-8 CJK chars are 3
-        // bytes) to get character counts. (SLOP needs testing)
-
-        // for _ in 0..before_length.div_ceil(3) {
-        //     self.events.push(Event::Key {
-        //         key: Key::Backspace,
-        //         physical_key: None,
-        //         pressed: true,
-        //         repeat: false,
-        //         modifiers: self.modifiers,
-        //     });
-        // }
-        // for _ in 0..after_length.div_ceil(3) {
-        //     self.events.push(Event::Key {
-        //         key: Key::Delete,
-        //         physical_key: None,
-        //         pressed: true,
-        //         repeat: false,
-        //         modifiers: self.modifiers,
-        //     });
-        // }
     }
 }
 

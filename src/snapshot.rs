@@ -1,9 +1,7 @@
-//! `stickynotes --snapshot <file.png>`: draws the panel off screen, with the
-//! same GPU path as on screen, and saves it as a PNG. For checking how it
-//! looks without putting anything on the desktop (the panel is a layer-shell
-//! surface, so it can't be opened somewhere hidden).
-//! `--snapshot-note <id> <file.png>` draws a desktop note the same way, as
-//! if it had the keyboard (so with its format bar).
+//! Draws a UI off screen, with the same GPU path as on screen, and saves it
+//! as a PNG: for checking how it looks without putting anything on the
+//! desktop (a layer-shell surface can't be opened somewhere hidden). The
+//! apps' `--snapshot` options use it.
 
 use egui_wgpu::wgpu;
 use std::path::Path;

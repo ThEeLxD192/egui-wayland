@@ -1,7 +1,3 @@
-// use crate::LayerSurfaceContainer;
-// use crate::PopupContainer;
-// use crate::SubsurfaceContainer;
-// use crate::WindowContainer;
 use log::trace;
 use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
@@ -77,9 +73,6 @@ use wayland_client::protocol::wl_seat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewport::{self};
 use wayland_protocols::wp::viewporter::client::wp_viewporter;
@@ -113,21 +106,6 @@ pub enum WaylandEvent {
     KeyRepeat(KeyEvent),
     PointerEvent((WlSurface, (f64, f64), PointerEventKind)),
     ModifiersChanged(smithay_client_toolkit::seat::keyboard::Modifiers),
-    ImeEnter(WlSurface),
-    ImeLeave(WlSurface),
-    /// The text to commit to the input field. `None` clears any pending
-    /// preedit.
-    ImeCommitString(Option<String>),
-    /// Preedit (in-progress composition) text, cursor byte offset from the
-    /// start of the preedit string to the beginning and end of the cursor
-    /// selection (`cursor_begin`, `cursor_end`). Both are `-1` when there
-    /// is no cursor.
-    ImePreeditString(Option<String>, i32, i32),
-    /// Number of bytes to delete before (`before_length`) and after
-    /// (`after_length`) the current cursor position.
-    ImeDeleteSurroundingText(u32, u32),
-    /// Signals that a complete set of IME events has been sent for this serial.
-    ImeDone(u32),
     /// A drag carrying files entered the surface, at this position.
     DndEnter(WlSurface, f64, f64),
     DndMotion(WlSurface, f64, f64),
@@ -210,8 +188,6 @@ impl WaylandEvent {
             WaylandEvent::KeyboardEnter(s, _, _) => Some(s),
             WaylandEvent::KeyboardLeave(s) => Some(s),
             WaylandEvent::PointerEvent((s, _, _)) => Some(s),
-            WaylandEvent::ImeEnter(s) => Some(s),
-            WaylandEvent::ImeLeave(s) => Some(s),
             WaylandEvent::DndEnter(s, _, _) => Some(s),
             WaylandEvent::DndMotion(s, _, _) => Some(s),
             WaylandEvent::DndLeave(s) => Some(s),
@@ -251,14 +227,19 @@ pub struct Application {
     pub xdg_shell: XdgShell,
     pub layer_shell: LayerShell,
     pub viewporter: SimpleGlobal<WpViewporter, 1>,
-    pub text_input_manager: Option<SimpleGlobal<ZwpTextInputManagerV3, 1>>,
-    pub text_input: Option<ZwpTextInputV3>,
     /// Shared by every egui surface; created with the first one.
     pub gpu: std::sync::OnceLock<Arc<crate::Gpu>>,
     /// Hyprland's focus grabs; None on other compositors.
     focus_grab_manager: Option<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1>,
 
-    cursor_shape_manager: CursorShapeManager,
+    /// None where the compositor has no cursor-shape-v1: the cursor then
+    /// stays whatever the compositor shows.
+    cursor_shape_manager: Option<CursorShapeManager>,
+    /// The seat's keyboard and pointer, while it has them: a device can be
+    /// unplugged and plugged back (a wireless mouse's receiver), and an
+    /// object kept from before would deliver every event twice.
+    keyboard: Option<WlKeyboard>,
+    pointer: Option<WlPointer>,
     last_pointer_enter_serial: Option<u32>,
     last_pointer: Option<WlPointer>,
     pointer_shape_devices: HashMap<ObjectId, WpCursorShapeDeviceV1>,
@@ -336,15 +317,9 @@ impl Application {
         let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg shell not available");
         let shm_state = Shm::bind(&globals, &qh).expect("wl_shm not available");
         let layer_shell = LayerShell::bind(&globals, &qh).expect("layer shell not available");
-        let cursor_shape_manager =
-            CursorShapeManager::bind(&globals, &qh).expect("cursor shape manager not available");
+        let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
         let viewporter = SimpleGlobal::<WpViewporter, 1>::bind(&globals, &qh)
             .expect("wp_viewporter not available");
-
-        // TODO: Enable IME support in future
-        // let text_input_manager = SimpleGlobal::<ZwpTextInputManagerV3,
-        // 1>::bind(&globals, &qh) .expect("zwp_text_input_manager_v3 not
-        // available");
 
         // One data device serves both the clipboard and drag and drop: the
         // compositor delivers a drag to only one data device per client.
@@ -369,11 +344,11 @@ impl Application {
             xdg_shell,
             layer_shell,
             viewporter,
-            text_input_manager: None,
-            text_input: None,
             gpu: std::sync::OnceLock::new(),
             focus_grab_manager,
             cursor_shape_manager,
+            keyboard: None,
+            pointer: None,
             last_pointer_enter_serial: None,
             last_pointer: None,
             pointer_shape_devices: HashMap::new(),
@@ -435,6 +410,7 @@ impl Application {
     pub fn set_cursor(&mut self, shape: Shape) {
         if let Some(serial) = self.last_pointer_enter_serial
             && let Some(pointer) = &self.last_pointer
+            && let Some(manager) = &self.cursor_shape_manager
         {
             let pointer_id = pointer.id();
             let device = self
@@ -445,8 +421,7 @@ impl Application {
                         "[COMMON] Creating new cursor shape device for pointer id {}",
                         pointer.id()
                     );
-                    self.cursor_shape_manager
-                        .get_shape_device(pointer, &self.qh)
+                    manager.get_shape_device(pointer, &self.qh)
                 });
             device.set_shape(serial, shape);
         }
@@ -606,7 +581,7 @@ impl InternalDispatcherThread {
                         // The compositor quit or crashed. Tell the main loop,
                         // or it would wait forever and keep the
                         // single-instance socket of a dead app.
-                        log::error!("conexión con Wayland perdida: {e:?}");
+                        log::error!("lost the Wayland connection: {e:?}");
                         disconnected.store(true, Ordering::Release);
                         (dispatch_fn)(DispatchToken::external());
                         break;
@@ -663,9 +638,9 @@ impl InternalDispatcherThread {
                 let _ = self.count_sender.send(Some(count));
             }
             Err(e) => {
-                // A protocol error ends the connection: leave saving
-                // instead of panicking with unsaved notes.
-                log::error!("error de Wayland: {e:?}");
+                // A protocol error ends the connection: let the app quit
+                // cleanly (saving what it must) instead of panicking.
+                log::error!("Wayland protocol error: {e:?}");
                 self.disconnected.store(true, Ordering::Release);
                 let _ = self.count_sender.send(None);
             }
@@ -673,20 +648,6 @@ impl InternalDispatcherThread {
         app.take_wayland_events()
     }
 }
-
-// This doesn't work properly because it is
-// more likely that the locking thread is stuck at prepare_read or
-// read_without_dispatch, then the signaling here won't be received until those
-// calls return.
-// impl Drop for AsyncDispatcher {
-//     fn drop(&mut self) {
-//         // Terminate the lock thread
-//         self.count_sender.send(None).unwrap();
-//         if let Some(thread) = self.lock_thread.take() {
-//             let _ = thread.join();
-//         }
-//     }
-// }
 
 impl CompositorHandler for Application {
     fn scale_factor_changed(
@@ -983,35 +944,27 @@ impl SeatHandler for Application {
         capability: Capability,
     ) {
         trace!("[MAIN] New seat capability: {:?}", capability);
-        if capability == Capability::Keyboard {
-            trace!("[MAIN] Creating wl_keyboard");
-            match self.seat_state.get_keyboard(qh, &seat, None) {
-                Ok(_wl_keyboard) => {
-                    trace!("[MAIN] wl_keyboard created successfully");
-                }
-                Err(e) => {
-                    trace!("[MAIN] Failed to create wl_keyboard: {:?}", e);
-                }
-            }
-            if self.text_input.is_none()
-                && let Some(manager) = self.text_input_manager.as_ref()
-                    && let Ok(manager) = manager.get() {
-                        self.text_input = Some(manager.get_text_input(&seat, qh, ()));
-                        trace!("[MAIN] Created zwp_text_input_v3");
-                    }
+        // One per seat, for the clipboard and drag and drop, whichever
+        // device comes first.
+        if self.data_device.is_none()
+            && let Some(manager) = &self.data_device_manager
+        {
+            self.data_device = Some(manager.get_data_device(qh, &seat));
         }
-        if capability == Capability::Pointer {
-            let pointer = self.seat_state.get_pointer(qh, &seat);
-            trace!("[MAIN] Creating themed pointer");
-            if self.relative_pointer.is_none()
-                && let Ok(pointer) = &pointer
-            {
-                self.relative_pointer = self.relative_pointer_state.get_relative_pointer(pointer, qh).ok();
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            match self.seat_state.get_keyboard(qh, &seat, None) {
+                Ok(keyboard) => self.keyboard = Some(keyboard),
+                Err(e) => log::warn!("no keyboard: {e:?}"),
             }
-            if self.data_device.is_none()
-                && let Some(manager) = &self.data_device_manager
-            {
-                self.data_device = Some(manager.get_data_device(qh, &seat));
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            match self.seat_state.get_pointer(qh, &seat) {
+                Ok(pointer) => {
+                    // Optional: without it, moving a layer surface by dragging is jumpy.
+                    self.relative_pointer = self.relative_pointer_state.get_relative_pointer(&pointer, qh).ok();
+                    self.pointer = Some(pointer);
+                }
+                Err(e) => log::warn!("no pointer: {e:?}"),
             }
         }
     }
@@ -1021,8 +974,32 @@ impl SeatHandler for Application {
         _conn: &Connection,
         _: &QueueHandle<Self>,
         _: wl_seat::WlSeat,
-        _capability: Capability,
+        capability: Capability,
     ) {
+        trace!("[MAIN] Seat capability removed: {:?}", capability);
+        if capability == Capability::Keyboard
+            && let Some(keyboard) = self.keyboard.take()
+        {
+            self.key_repeat.stop();
+            if keyboard.version() >= 3 {
+                keyboard.release();
+            }
+        }
+        if capability == Capability::Pointer
+            && let Some(pointer) = self.pointer.take()
+        {
+            if let Some(relative) = self.relative_pointer.take() {
+                relative.destroy();
+            }
+            if let Some(device) = self.pointer_shape_devices.remove(&pointer.id()) {
+                device.destroy();
+            }
+            self.last_pointer = None;
+            self.last_pointer_enter_serial = None;
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -1045,84 +1022,6 @@ impl ProvidesRegistryState for Application {
 impl AsMut<SimpleGlobal<WpViewporter, 1>> for Application {
     fn as_mut(&mut self) -> &mut SimpleGlobal<WpViewporter, 1> {
         &mut self.viewporter
-    }
-}
-
-// impl AsMut<SimpleGlobal<ZwpTextInputManagerV3, 1>> for Application {
-//     fn as_mut(&mut self) -> &mut SimpleGlobal<ZwpTextInputManagerV3, 1> {
-//         self.text_input_manager.as_mut().unwrap()
-//     }
-// }
-
-impl Dispatch<ZwpTextInputV3, ()> for Application {
-    fn event(
-        state: &mut Application,
-        _ti: &ZwpTextInputV3,
-        evt: zwp_text_input_v3::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match evt {
-            zwp_text_input_v3::Event::Enter { surface } => {
-                trace!(
-                    "[COMMON] Text input enter event for surface {:?}",
-                    surface.id()
-                );
-                state.push_wayland_event(WaylandEvent::ImeEnter(surface));
-            }
-            zwp_text_input_v3::Event::Leave { surface } => {
-                trace!(
-                    "[COMMON] Text input leave event for surface {:?}",
-                    surface.id()
-                );
-                state.push_wayland_event(WaylandEvent::ImeLeave(surface));
-            }
-            zwp_text_input_v3::Event::CommitString { text } => {
-                trace!("[COMMON] Received committed text input: {:?}", text);
-                state.push_wayland_event(WaylandEvent::ImeCommitString(text));
-            }
-            zwp_text_input_v3::Event::PreeditString {
-                text,
-                cursor_begin,
-                cursor_end,
-            } => {
-                trace!(
-                    "[COMMON] Received preedit text input: text={:?}, cursor_begin={}, \
-                     cursor_end={}",
-                    text, cursor_begin, cursor_end
-                );
-                state.push_wayland_event(WaylandEvent::ImePreeditString(
-                    text,
-                    cursor_begin,
-                    cursor_end,
-                ));
-            }
-            zwp_text_input_v3::Event::DeleteSurroundingText {
-                before_length,
-                after_length,
-            } => {
-                trace!(
-                    "[COMMON] Received delete surrounding text input: before_length={}, \
-                     after_length={}",
-                    before_length, after_length
-                );
-                state.push_wayland_event(WaylandEvent::ImeDeleteSurroundingText(
-                    before_length,
-                    after_length,
-                ));
-            }
-            zwp_text_input_v3::Event::Done { serial } => {
-                trace!(
-                    "[COMMON] Received text input done event with serial {}",
-                    serial
-                );
-                state.push_wayland_event(WaylandEvent::ImeDone(serial));
-            }
-            _ => {
-                trace!("[COMMON] Received unhandled text input event: {:?}", evt);
-            }
-        }
     }
 }
 
@@ -1425,41 +1324,3 @@ impl DataSourceHandler for Application {
 
 delegate_registry!(Application);
 smithay_client_toolkit::delegate_dispatch2!(Application);
-
-// ----------------------------------------------------------------
-// Request frame helper
-// ----------------------------------------------------------------
-// pub trait RequestFrame {
-//     fn request_frame(&self, qh: &QueueHandle<Application>);
-// }
-
-// impl RequestFrame for LayerSurface {
-//     fn request_frame(&self, qh: &QueueHandle<Application>) {
-//         let wl_surface = self.wl_surface();
-//         wl_surface.frame(qh, wl_surface.clone());
-//         wl_surface.commit();
-//     }
-// }
-
-// impl RequestFrame for Window {
-//     fn request_frame(&self, qh: &QueueHandle<Application>) {
-//         let wl_surface = self.wl_surface();
-//         wl_surface.frame(qh, wl_surface.clone());
-//         wl_surface.commit();
-//     }
-// }
-
-// impl RequestFrame for Popup {
-//     fn request_frame(&self, qh: &QueueHandle<Application>) {
-//         let wl_surface = self.wl_surface();
-//         wl_surface.frame(qh, wl_surface.clone());
-//         wl_surface.commit();
-//     }
-// }
-
-// impl RequestFrame for WlSurface {
-//     fn request_frame(&self, qh: &QueueHandle<Application>) {
-//         self.frame(qh, self.clone());
-//         self.commit();
-//     }
-// }
