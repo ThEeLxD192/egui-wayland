@@ -73,6 +73,9 @@ use wayland_client::protocol::wl_seat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewport::{self};
 use wayland_protocols::wp::viewporter::client::wp_viewporter;
@@ -84,8 +87,14 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 /// application-level event enum.
 #[derive(Debug, Clone)]
 pub enum WaylandEvent {
-    /// WlSurface and the timestamp
+    /// Time to draw a frame (egui asked for one, or the app did).
     Frame(WlSurface, u32),
+    /// The compositor showed the last frame (a frame callback): the surface
+    /// is visible and ready for the next one.
+    FrameDone(WlSurface),
+    /// The compositor's preferred scale for the surface (wp_fractional_scale:
+    /// 1.25, 1.5...), which replaces the whole-number one.
+    FractionalScaleChanged(WlSurface, f64),
     ScaleFactorChanged(WlSurface, i32),
     TransformChanged(WlSurface),
     SurfaceEnteredOutput(WlSurface, WlOutput),
@@ -176,6 +185,8 @@ impl WaylandEvent {
     pub fn get_wl_surface(&self) -> Option<&WlSurface> {
         match self {
             WaylandEvent::Frame(s, _) => Some(s),
+            WaylandEvent::FrameDone(s) => Some(s),
+            WaylandEvent::FractionalScaleChanged(s, _) => Some(s),
             WaylandEvent::ScaleFactorChanged(s, _) => Some(s),
             WaylandEvent::TransformChanged(s) => Some(s),
             WaylandEvent::SurfaceEnteredOutput(s, _) => Some(s),
@@ -229,6 +240,9 @@ pub struct Application {
     pub viewporter: SimpleGlobal<WpViewporter, 1>,
     /// Shared by every egui surface; created with the first one.
     pub gpu: std::sync::OnceLock<Arc<crate::Gpu>>,
+    /// Fractional scales (1.25, 1.5...); None without the protocol, where
+    /// the whole-number scale of wl_surface is used.
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     /// Hyprland's focus grabs; None on other compositors.
     focus_grab_manager: Option<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1>,
 
@@ -332,6 +346,7 @@ impl Application {
         let relative_pointer_state = RelativePointerState::bind(&globals, &qh);
         // Optional: Hyprland only.
         let focus_grab_manager = globals.bind(&qh, 1..=1, ()).ok();
+        let fractional_scale_manager = globals.bind(&qh, 1..=1, ()).ok();
 
         Self {
             wayland_events: Arc::new(Mutex::new(Vec::new())),
@@ -349,6 +364,7 @@ impl Application {
             viewporter,
             gpu: std::sync::OnceLock::new(),
             focus_grab_manager,
+            fractional_scale_manager,
             cursor_shape_manager,
             keyboard: None,
             pointer: None,
@@ -420,6 +436,13 @@ impl Application {
         }
         grab.commit();
         Some(FocusGrab { grab })
+    }
+
+    /// Follows the compositor's fractional scale for `surface`; None
+    /// without the protocol.
+    pub(crate) fn fractional_scale(&self, surface: &WlSurface) -> Option<WpFractionalScaleV1> {
+        let manager = self.fractional_scale_manager.as_ref()?;
+        Some(manager.get_fractional_scale(surface, &self.qh, surface.clone()))
     }
 
     /// Serial of the latest key or button press (xdg_popup grabs and
@@ -701,7 +724,8 @@ impl CompositorHandler for Application {
         surface: &WlSurface,
         time: u32,
     ) {
-        self.push_wayland_event(WaylandEvent::Frame(surface.clone(), time));
+        let _ = time;
+        self.push_wayland_event(WaylandEvent::FrameDone(surface.clone()));
     }
 
     fn surface_enter(
@@ -1084,6 +1108,34 @@ impl Dispatch<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus
     ) {
         if let wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::Event::Cleared = event {
             state.push_wayland_event(WaylandEvent::FocusGrabCleared(grab.id()));
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for Application {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, WlSurface> for Application {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            // In 120ths: 150 is 1.25.
+            state.push_wayland_event(WaylandEvent::FractionalScaleChanged(surface.clone(), f64::from(scale) / 120.0));
         }
     }
 }

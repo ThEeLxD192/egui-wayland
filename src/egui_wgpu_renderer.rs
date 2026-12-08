@@ -344,15 +344,17 @@ impl EguiWgpuRenderer {
         }
     }
 
-    /// Renders EGUI output to the WGPU surface
-    /// Returns silently if the surface is suspended.
+    /// Renders EGUI output to the WGPU surface. `before_present` runs right
+    /// before the frame goes to the compositor. False if nothing was shown
+    /// (suspended, or no texture to draw on).
     pub fn render_to_wgpu(
         &mut self,
         mut egui_fulloutput: egui::FullOutput,
         width: u32,
         height: u32,
         pixels_per_point: f32,
-    ) {
+        before_present: impl FnOnce(),
+    ) -> bool {
         // EGUI Screen descriptor for this frame
         let screen_descriptor = ScreenDescriptor {
             size_in_pixels: [width, height],
@@ -381,7 +383,7 @@ impl EguiWgpuRenderer {
                     self.egui_renderer.free_texture(id);
                 }
                 egui_fulloutput.textures_delta.clear();
-                return;
+                return false;
             }
         };
 
@@ -462,6 +464,8 @@ impl EguiWgpuRenderer {
         egui_fulloutput.textures_delta.clear();
 
         // Present after submitting the frame.
+        before_present();
         self.gpu.queue.present(surface_texture);
+        true
     }
 }

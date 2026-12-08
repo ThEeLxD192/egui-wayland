@@ -26,7 +26,6 @@ enum FrameSchedulerSignal {
 
 /// Schedules frame updates based on egui's repaint requests.
 pub(crate) struct FrameScheduler {
-    #[allow(dead_code)]
     thread: Option<std::thread::JoinHandle<()>>,
     current_deadline: Arc<Mutex<Option<Instant>>>,
     fps_target: Arc<Mutex<f32>>,
@@ -128,6 +127,10 @@ impl FrameScheduler {
 impl Drop for FrameScheduler {
     fn drop(&mut self) {
         let _ = self.sender.send(FrameSchedulerSignal::Exit);
-        self.thread.take().unwrap().join().unwrap();
+        // A thread that panicked already said so: panicking again here, maybe
+        // while unwinding, would abort the app instead of letting it save.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }

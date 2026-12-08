@@ -19,15 +19,22 @@ use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::time::Duration;
+use std::time::Instant;
+use wayland_client::QueueHandle;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
 /// Frame rate until the monitor is known, or if it reports none.
 const DEFAULT_REFRESH: f32 = 60.0;
 const MIN_REFRESH: f32 = 20.0;
 const MAX_REFRESH: f32 = 500.0;
+/// How long a shown frame may go without the compositor's frame callback
+/// before the next one is drawn anyway: a hidden surface (another
+/// workspace, a monitor turned off) gets none, and draws this often.
+const FRAME_WAIT: Duration = Duration::from_secs(1);
 
 /// Surface-specific EGUI state
 pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
@@ -40,7 +47,17 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     init_height: u32,
     width: u32,  // WGPU Surface width in logical pixels
     height: u32, // WGPU Surface height in logical pixels
+    /// The whole-number scale of wl_surface (used without fractional scale).
     scale_factor: i32,
+    /// Follows the compositor's fractional scale; None without the protocol.
+    fractional: Option<WpFractionalScaleV1>,
+    /// The fractional scale the compositor prefers, once it said.
+    fractional_scale: Option<f64>,
+    /// A frame was shown and its frame callback hasn't come yet (since then).
+    awaiting_frame: Option<Instant>,
+    /// A frame was due while waiting: draw it when the callback comes.
+    frame_wanted: bool,
+    qh: QueueHandle<Application>,
     suspended: bool,
     last_fulloutput: Option<egui::FullOutput>,
     has_keyboard_focus: bool,
@@ -64,6 +81,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         let wl_surface = kind.get_wl_surface();
         let egui_context = Context::default();
         let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn, &app.gpu, app.lost_handler());
+        let fractional = app.fractional_scale(wl_surface);
         let input_state = WaylandToEguiInput::new();
         let emitter = app.get_event_emitter();
         let wl_surface_clone = wl_surface.clone();
@@ -92,6 +110,11 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             width,
             height,
             scale_factor: 1,
+            fractional,
+            fractional_scale: None,
+            awaiting_frame: None,
+            frame_wanted: false,
+            qh: app.qh.clone(),
             suspended: false,
             last_fulloutput: None,
             has_keyboard_focus: false,
@@ -219,12 +242,12 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     }
 
     fn scale_factor_changed(&mut self, new_factor: i32) {
-        self.wl_surface().set_buffer_scale(new_factor);
-        let factor = new_factor.max(1);
-        if factor == self.scale_factor {
-            return;
+        // With fractional scale, buffers are sized by it and placed by the
+        // viewport: the buffer scale stays 1, as that protocol asks.
+        if self.fractional.is_none() {
+            self.wl_surface().set_buffer_scale(new_factor);
         }
-        self.scale_factor = factor;
+        self.scale_factor = new_factor.max(1);
     }
 
     /// Request a frame via dispatching
@@ -255,7 +278,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     fn process_egui_frame(&mut self, ui: &mut impl FnMut(&mut egui::Ui)) {
         let raw_input = self.input_state.take_raw_input();
         self.egui_context
-            .set_pixels_per_point(self.physical_scale() as f32);
+            .set_pixels_per_point(self.scale() as f32);
         let full_output = self.egui_context.run_ui(raw_input, ui);
         for command in &full_output.platform_output.commands {
             self.input_state.handle_output_command(command);
@@ -282,12 +305,21 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     /// Only call this when necessary (e.g., on frame callback or when content
     /// changed)
     fn render_to_wgpu(&mut self, full_output: egui::FullOutput) {
-        let width = self.width.saturating_mul(self.physical_scale());
-        let height = self.height.saturating_mul(self.physical_scale());
-        let pixels_per_point = self.physical_scale() as f32;
+        let width = self.physical(self.width);
+        let height = self.physical(self.height);
+        let pixels_per_point = self.scale() as f32;
 
-        self.renderer
-            .render_to_wgpu(full_output, width, height, pixels_per_point);
+        // Asked right before the frame is presented, so it goes with that
+        // commit: the compositor says when the frame is shown, which paces
+        // the next one (and stops drawing while the surface is hidden).
+        let surface = self.wl_surface().clone();
+        let qh = &self.qh;
+        let shown = self.renderer.render_to_wgpu(full_output, width, height, pixels_per_point, || {
+            surface.frame(qh, FrameCallbackData(surface.clone()));
+        });
+        if shown {
+            self.awaiting_frame = Some(Instant::now());
+        }
     }
 
     /// Full render of EGUI frame (layout, input + GPU rendering)
@@ -298,6 +330,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
 
     /// Draws the frames processed since the last one.
     fn present(&mut self) {
+        self.frame_wanted = false;
         if !self.configured {
             return;
         }
@@ -311,6 +344,32 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
 
         if let Some(full_output) = self.last_fulloutput.take() {
             self.render_to_wgpu(full_output);
+        }
+    }
+
+    /// Time for a frame (egui asked for one). Drawn now, unless the last
+    /// one isn't on screen yet: then when the compositor says it is, or
+    /// after `FRAME_WAIT` if it never does (a hidden surface).
+    fn frame_due(&mut self, app: &mut Application, ui: &mut impl FnMut(&mut egui::Ui)) {
+        if let Some(since) = self.awaiting_frame {
+            let waited = since.elapsed();
+            if waited < FRAME_WAIT {
+                self.frame_wanted = true;
+                self.frame_scheduler.schedule_frame(FRAME_WAIT - waited);
+                return;
+            }
+            self.awaiting_frame = None;
+        }
+        self.process_egui_frame(ui);
+        self.update_cursor(app);
+        self.present();
+    }
+
+    /// The compositor showed the last frame: draw the one that waited.
+    fn frame_done(&mut self, app: &mut Application, ui: &mut impl FnMut(&mut egui::Ui)) {
+        self.awaiting_frame = None;
+        if self.frame_wanted {
+            self.frame_due(app, ui);
         }
     }
 
@@ -329,8 +388,16 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         }
     }
 
-    fn physical_scale(&self) -> u32 {
-        self.scale_factor.max(1) as u32
+    /// Physical pixels per logical one: the fractional scale (1.25, 1.5...)
+    /// if the compositor gives one, else the whole-number one.
+    fn scale(&self) -> f64 {
+        self.fractional_scale.unwrap_or(f64::from(self.scale_factor.max(1)))
+    }
+
+    /// A logical length in physical pixels, rounded as the fractional
+    /// scale protocol does (half away from zero).
+    fn physical(&self, logical: u32) -> u32 {
+        ((f64::from(logical) * self.scale()).round() as u32).max(1)
     }
 
     /// Handles the events meant for this surface (and those for every
@@ -383,15 +450,22 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 }
                 // A monitor changed mode (its refresh rate may be new).
                 WaylandEvent::OutputUpdated(_) => self.update_refresh(app),
-                WaylandEvent::Frame(_, _) => {
-                    self.process_egui_frame(ui);
-                    self.update_cursor(app);
-                    self.present();
-                }
+                WaylandEvent::Frame(_, _) => self.frame_due(app, ui),
+                WaylandEvent::FrameDone(_) => self.frame_done(app, ui),
                 WaylandEvent::ScaleFactorChanged(_, factor) => {
+                    let before = self.scale();
                     self.scale_factor_changed(*factor);
-                    self.process_egui_frame(ui);
-                    self.request_frame();
+                    if self.scale() != before {
+                        self.process_egui_frame(ui);
+                        self.request_frame();
+                    }
+                }
+                WaylandEvent::FractionalScaleChanged(_, scale) => {
+                    if scale.is_finite() && *scale > 0.0 && self.fractional_scale != Some(*scale) {
+                        self.fractional_scale = Some(*scale);
+                        self.process_egui_frame(ui);
+                        self.request_frame();
+                    }
                 }
                 WaylandEvent::PointerEvent((surface, position, event_kind)) => {
                     self.handle_pointer_event(&PointerEvent {
@@ -525,6 +599,19 @@ fn dropped_uri_list_id() -> egui::Id {
 /// Files dropped on the surface since the last call, as a `text/uri-list`.
 pub fn take_dropped_uri_list(ctx: &Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp::<String>(dropped_uri_list_id()))
+}
+
+impl<T: Into<Kind> + Clone> Drop for EguiSurfaceState<T> {
+    /// The viewport and fractional scale objects go before the surface
+    /// (dropped after this): each popup would leave them behind otherwise.
+    fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        if let Some(fractional) = self.fractional.take() {
+            fractional.destroy();
+        }
+    }
 }
 
 impl<T: Into<Kind> + Clone> Deref for EguiSurfaceState<T> {
