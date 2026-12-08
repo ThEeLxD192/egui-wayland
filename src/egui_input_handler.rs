@@ -64,7 +64,13 @@ impl WaylandToEguiInput {
 
     pub fn handle_pointer_event(&mut self, event: &PointerEvent) {
         match &event.kind {
-            PointerEventKind::Enter { .. } => {}
+            // Enter has the position too: a surface that appears under a
+            // still pointer (a popup) gets no motion before the click.
+            PointerEventKind::Enter { .. } => {
+                let (x, y) = event.position;
+                self.pointer_pos = Pos2::new(x as f32, y as f32);
+                self.events.push(Event::PointerMoved(self.pointer_pos));
+            }
             PointerEventKind::Leave { .. } => {
                 self.events.push(Event::PointerGone);
             }
