@@ -71,6 +71,8 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     /// The compositor configured it: before that, attaching a buffer is a
     /// protocol error (frames are kept until then).
     configured: bool,
+    /// A size `resize` asked for, applied once no frame is on its way.
+    pending_size: Option<(u32, u32)>,
     egui_context: Context,
     frame_scheduler: FrameScheduler,
 }
@@ -122,6 +124,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             cursor_sent: None,
             outputs: Vec::new(),
             configured: false,
+            pending_size: None,
             egui_context,
             frame_scheduler,
         }
@@ -301,10 +304,51 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.process_egui_frame(ui);
     }
 
+    /// Makes the surface `width`×`height` (logical; a layer surface's size
+    /// is set here too) with a frame drawn at that size in the same commit.
+    /// Committing the size alone shows the old frame in the new box until
+    /// the configure's frame comes: a smear for a frame.
+    ///
+    /// It waits for the frame on screen, if one is still on its way:
+    /// Hyprland takes a layer surface's size when it applies a commit, not
+    /// when it gets it, and a commit waits for its buffer to be drawn. The
+    /// size sent while the last frame was being drawn would go with that
+    /// frame, the old one stretched to the new size.
+    pub fn resize(&mut self, app: &mut Application, width: u32, height: u32, ui: &mut impl FnMut(&mut egui::Ui)) {
+        self.pending_size = Some((width.max(1), height.max(1)));
+        self.frame_due(app, ui);
+    }
+
+    /// The size `resize` asked for, with a frame drawn at it.
+    fn apply_resize(&mut self, app: &mut Application, ui: &mut impl FnMut(&mut egui::Ui)) {
+        let Some((width, height)) = self.pending_size.take() else {
+            return;
+        };
+        if let Kind::LayerSurface(layer) = &self.kind {
+            layer.set_size(width, height);
+        }
+        self.width = width;
+        self.height = height;
+        self.input_state.set_screen_size(width, height);
+        if !self.configured {
+            // The first configure brings the frame.
+            self.wl_surface().commit();
+            return;
+        }
+        self.resize_viewport(app, width, height);
+        self.process_egui_frame(ui);
+        self.update_cursor(app);
+        if !self.present() {
+            // Nothing drawn (suspended, or no image to draw on): the size
+            // still goes, the configure's frame follows.
+            self.wl_surface().commit();
+        }
+    }
+
     /// Render the last processed EGUI frame to WGPU
     /// Only call this when necessary (e.g., on frame callback or when content
-    /// changed)
-    fn render_to_wgpu(&mut self, full_output: egui::FullOutput) {
+    /// changed). Whether a frame was presented (and so committed).
+    fn render_to_wgpu(&mut self, full_output: egui::FullOutput) -> bool {
         let width = self.physical(self.width);
         let height = self.physical(self.height);
         let pixels_per_point = self.scale() as f32;
@@ -320,6 +364,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         if shown {
             self.awaiting_frame = Some(Instant::now());
         }
+        shown
     }
 
     /// Full render of EGUI frame (layout, input + GPU rendering)
@@ -328,22 +373,24 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.present();
     }
 
-    /// Draws the frames processed since the last one.
-    fn present(&mut self) {
+    /// Draws the frames processed since the last one; whether one was
+    /// presented.
+    fn present(&mut self) -> bool {
         self.frame_wanted = false;
         if !self.configured {
-            return;
+            return false;
         }
         if self.suspended {
             trace!(
                 "[EGUI] Skipping rendering for suspended surface {:?}",
                 self.wl_surface().id()
             );
-            return;
+            return false;
         }
 
-        if let Some(full_output) = self.last_fulloutput.take() {
-            self.render_to_wgpu(full_output);
+        match self.last_fulloutput.take() {
+            Some(full_output) => self.render_to_wgpu(full_output),
+            None => false,
         }
     }
 
@@ -360,6 +407,10 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             }
             self.awaiting_frame = None;
         }
+        if self.pending_size.is_some() {
+            self.apply_resize(app, ui);
+            return;
+        }
         self.process_egui_frame(ui);
         self.update_cursor(app);
         self.present();
@@ -368,7 +419,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     /// The compositor showed the last frame: draw the one that waited.
     fn frame_done(&mut self, app: &mut Application, ui: &mut impl FnMut(&mut egui::Ui)) {
         self.awaiting_frame = None;
-        if self.frame_wanted {
+        if self.frame_wanted || self.pending_size.is_some() {
             self.frame_due(app, ui);
         }
     }
