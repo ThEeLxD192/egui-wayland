@@ -139,6 +139,39 @@ pub enum WaylandEvent {
     RelativeMotion(f64, f64),
     /// What a paste requested with [`Application::request_paste`] brings.
     PasteText(WlSurface, Pasted),
+    /// A focus grab ([`Application::focus_grab`]) ended: the user clicked
+    /// outside its surfaces. Its id is [`FocusGrab::id`].
+    FocusGrabCleared(ObjectId),
+}
+
+/// Hyprland's focus grab (hyprland_focus_grab_v1): while it lives, input
+/// goes only to its surfaces, and a click anywhere else ends it with
+/// [`WaylandEvent::FocusGrabCleared`]. Popups use it to close on a click
+/// outside. Dropping it ends it.
+pub struct FocusGrab {
+    grab: wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::HyprlandFocusGrabV1,
+}
+
+impl FocusGrab {
+    pub fn id(&self) -> ObjectId {
+        self.grab.id()
+    }
+
+    pub fn add_surface(&self, surface: &WlSurface) {
+        self.grab.add_surface(surface);
+        self.grab.commit();
+    }
+
+    pub fn remove_surface(&self, surface: &WlSurface) {
+        self.grab.remove_surface(surface);
+        self.grab.commit();
+    }
+}
+
+impl Drop for FocusGrab {
+    fn drop(&mut self) {
+        self.grab.destroy();
+    }
 }
 
 /// A paste, read off the main thread: the text, and what else the
@@ -222,6 +255,8 @@ pub struct Application {
     pub text_input: Option<ZwpTextInputV3>,
     /// Shared by every egui surface; created with the first one.
     pub gpu: std::sync::OnceLock<Arc<crate::Gpu>>,
+    /// Hyprland's focus grabs; None on other compositors.
+    focus_grab_manager: Option<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1>,
 
     cursor_shape_manager: CursorShapeManager,
     last_pointer_enter_serial: Option<u32>,
@@ -317,6 +352,8 @@ impl Application {
         let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
         // Optional: without it, moving a layer surface by dragging is jumpy.
         let relative_pointer_state = RelativePointerState::bind(&globals, &qh);
+        // Optional: Hyprland only.
+        let focus_grab_manager = globals.bind(&qh, 1..=1, ()).ok();
 
         Self {
             wayland_events: Arc::new(Mutex::new(Vec::new())),
@@ -335,6 +372,7 @@ impl Application {
             text_input_manager: None,
             text_input: None,
             gpu: std::sync::OnceLock::new(),
+            focus_grab_manager,
             cursor_shape_manager,
             last_pointer_enter_serial: None,
             last_pointer: None,
@@ -375,6 +413,23 @@ impl Application {
 
     fn push_wayland_event(&self, event: WaylandEvent) {
         self.wayland_events.lock().unwrap().push(event);
+    }
+
+    /// Starts a focus grab on `surfaces` (see [`FocusGrab`]); None where
+    /// the compositor has no hyprland_focus_grab_v1.
+    pub fn focus_grab(&self, surfaces: &[&WlSurface]) -> Option<FocusGrab> {
+        let grab = self.focus_grab_manager.as_ref()?.create_grab(&self.qh, ());
+        for surface in surfaces {
+            grab.add_surface(surface);
+        }
+        grab.commit();
+        Some(FocusGrab { grab })
+    }
+
+    /// Serial of the latest key or button press (xdg_popup grabs and
+    /// clipboard requests need one).
+    pub fn last_input_serial(&self) -> u32 {
+        self.last_input_serial
     }
 
     pub fn set_cursor(&mut self, shape: Shape) {
@@ -1081,6 +1136,35 @@ impl Dispatch<WpViewport, ()> for Application {
         _: &QueueHandle<Self>,
     ) {
         // No events expected from wp_viewport
+    }
+}
+
+impl Dispatch<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1, ()>
+    for Application
+{
+    fn event(
+        _: &mut Self,
+        _: &wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1,
+        _: wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::HyprlandFocusGrabV1, ()> for Application {
+    fn event(
+        state: &mut Self,
+        grab: &wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::HyprlandFocusGrabV1,
+        event: wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wayland_protocols_hyprland::focus_grab::v1::client::hyprland_focus_grab_v1::Event::Cleared = event {
+            state.push_wayland_event(WaylandEvent::FocusGrabCleared(grab.id()));
+        }
     }
 }
 

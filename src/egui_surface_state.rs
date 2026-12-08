@@ -58,6 +58,9 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     /// Monitors the surface is on: it draws at the fastest one's refresh
     /// rate (a fixed 60 looks choppy on a 144 or 240 Hz monitor).
     outputs: Vec<WlOutput>,
+    /// The compositor configured it: before that, attaching a buffer is a
+    /// protocol error (frames are kept until then).
+    configured: bool,
     egui_context: Context,
     frame_scheduler: FrameScheduler,
 }
@@ -104,6 +107,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             pointer_inside: false,
             cursor_sent: None,
             outputs: Vec::new(),
+            configured: false,
             egui_context,
             frame_scheduler,
         }
@@ -153,6 +157,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.width = width.max(1);
         self.height = height.max(1);
         self.input_state.set_screen_size(self.width, self.height);
+        self.configured = true;
         self.suspended = window_state.is_some_and(|state| state.contains(WindowState::SUSPENDED));
 
         if self.suspended && !was_suspended {
@@ -275,6 +280,17 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         }
     }
 
+    /// Runs egui at `width`×`height` without drawing, before the surface is
+    /// shown: what `ui` lays out says how big to make the surface, so it
+    /// is not resized (and animated by the compositor) right after it
+    /// appears. Its output (font textures) is kept for the first frame.
+    pub fn measure(&mut self, width: u32, height: u32, ui: &mut impl FnMut(&mut egui::Ui)) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        self.input_state.set_screen_size(self.width, self.height);
+        self.process_egui_frame(ui);
+    }
+
     /// Render the last processed EGUI frame to WGPU
     /// Only call this when necessary (e.g., on frame callback or when content
     /// changed)
@@ -304,6 +320,9 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
 
     /// Draws the frames processed since the last one.
     fn present(&mut self) {
+        if !self.configured {
+            return;
+        }
         if self.suspended {
             trace!(
                 "[EGUI] Skipping rendering for suspended surface {:?}",

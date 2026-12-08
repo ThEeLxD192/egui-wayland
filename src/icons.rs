@@ -59,6 +59,21 @@ impl Icons {
         texture
     }
 
+    /// Like `get`, also looking in `extra` (a tray item's IconThemePath:
+    /// icons right in it, or in an icon theme layout under it) first.
+    pub fn get_with_path(&mut self, ctx: &egui::Context, name: &str, extra: &std::path::Path) -> Option<egui::TextureHandle> {
+        let key = format!("{}\0{name}", extra.display());
+        if let Some(found) = self.cache.get(&key) {
+            return found.clone();
+        }
+        let texture = find_under(extra, name, 4)
+            .or_else(|| self.find(name))
+            .and_then(|path| load(&path))
+            .map(|image| ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+        self.cache.insert(key, texture.clone());
+        texture
+    }
+
     fn find(&self, name: &str) -> Option<PathBuf> {
         if name.is_empty() {
             return None;
@@ -77,6 +92,25 @@ impl Icons {
         }
         None
     }
+}
+
+/// `name`.svg or .png in `dir` or its folders, `depth` levels down.
+fn find_under(dir: &std::path::Path, name: &str, depth: u32) -> Option<PathBuf> {
+    if name.is_empty() || !dir.is_dir() {
+        return None;
+    }
+    for ext in ["svg", "png"] {
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    subdirs.sort();
+    subdirs.iter().find_map(|d| find_under(d, name, depth - 1))
 }
 
 /// The `Directories=` of an index.theme, with how far each is from SIZE.
