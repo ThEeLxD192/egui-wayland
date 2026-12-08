@@ -39,6 +39,12 @@ pub struct WaylandToEguiInput {
     hovered_files: Vec<egui::HoveredFile>,
 }
 
+impl Default for WaylandToEguiInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WaylandToEguiInput {
     pub fn new() -> Self {
         Self {

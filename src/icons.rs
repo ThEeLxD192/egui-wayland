@@ -23,6 +23,12 @@ pub struct Icons {
     cache: HashMap<String, Option<egui::TextureHandle>>,
 }
 
+impl Default for Icons {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Icons {
     pub fn new() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
